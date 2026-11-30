@@ -1,6 +1,7 @@
 """0.8.0 checks: placing a moved panel by its reference picture, and the
 optional AI reader - parsing a model's answer, both providers' requests, and
-how Machine.fuse() settles a disagreement with the decoder.
+how Machine.fuse() settles a disagreement with the decoder (0.10.2: a digit
+the decoder cannot read held between model reads, and whose lights stand).
 
 No network: the providers' HTTP calls and the camera are swapped for fakes.
 """
@@ -247,7 +248,7 @@ def run(s=None):
         s.check("...read by the AI", st["read_by"], "ai")
         s.check("...not a decode problem", st["decode_problem"], "OFF")
         s.check("...reader ok", st["reader"], "ok")
-        s.check("...the model's lights used", st["state"], "running")
+        s.check("...and the machine still running", st["state"], "running")
 
         tie = machine(FakeAI([("45", RUNNING)], escalate=[("46", RUNNING)]))
         st = poll(tie, frame46)
@@ -349,6 +350,65 @@ def run(s=None):
                     (st["display"], f.ai_hold, len(f.ai.calls)), ("45", None, 2))
         finally:
             decoder.Reader._decode = real_decode
+
+        # 0.10.2 - a digit the decoder cannot read, between model reads (2026-11-30: a washer's
+        # tens digit read "?" for four minutes; the model answered whenever it was asked, at most
+        # every AI_UNSURE_GAP, and the reads in between went out as "?2" and "?0", no time remaining)
+        for text, held, want in (("?2", "34", "32"), ("?0", "30", "30"), ("?3", "34", "33"),
+                                 ("?9", "30", "29"), ("?8", "30", None), ("?1", "39", None),
+                                 ("?5", "34", None), ("3?", "35", "35"), ("2?", "30", "29"),
+                                 ("2?", "31", None), ("??", "30", None), ("?o", "do", None),
+                                 ("?9", "10", "09"), ("32", "34", None), ("?2", None, None)):
+            s.check(f"an unread digit after a held {held!r}: {text!r}", decoder.fill_unread(text, held), want)
+        h = machine(FakeAI([("46", RUNNING), ("42", RUNNING), ("??", [])]))
+        st = poll(h, garbled("46", pos))
+        s.check("(the model reads a display the decoder could not)",
+                (st["display"], st["read_by"], h.ai_hold), ("46", "ai", "46"))
+        st = poll(h, garbled("45", pos))
+        s.check("its display is held over the unread digit, with the digit that was read",
+                (st["display"], st["time_remaining"], st["reader"], st["decode_problem"], st["read_by"]),
+                ("45", 45, "ok", "OFF", "ai"))
+        s.check("...without asking the model, and the countdown follows",
+                (len(h.ai.calls), h.reader.last_clean, h.ai_hold), (1, "45", "45"))
+        st = poll(h, garbled("43", pos))
+        s.check("a display re-estimated a few minutes under it is followed too", st["display"], "43")
+        st = poll(h, garbled("49", pos))
+        s.check("a read digit that does not fit ends the hold: the \"?\" goes out as before",
+                (st["display"], st["time_remaining"], st["reader"], h.ai_hold), ("?9", None, "misread", None))
+        h.ai_last = clock() - decoder.AI_UNSURE_GAP - 5
+        st = poll(h, garbled("42", pos))
+        s.check("the model, asked again, is held again",
+                (st["display"], h.ai_hold, len(h.ai.calls)), ("42", "42", 2))
+        h.ai_last = clock() - decoder.AI_UNSURE_GAP - 5
+        st = poll(h, garbled("42", pos))
+        s.check("a model with no answer ends the hold",
+                (st["display"], st["reader"], h.ai_hold, len(h.ai.calls)), ("?2", "misread", None, 3))
+        st = poll(h, garbled("42", pos))
+        s.check("...and nothing is held until it answers", (st["display"], len(h.ai.calls)), ("?2", 3))
+
+        # 0.10.2 - the model's lights only while the lights themselves are in doubt (2026-11-30:
+        # with the washer's tens digit unread, the model's lights replaced the decoder's on every
+        # read it settled, and it named a wrong light on 6 reads of 8 - Rinse for Wash, 13 minutes early)
+        for text, other, want in (("?1", "31", True), ("?1", "30", False), ("3?", "31", True),
+                                  ("31", "31", True), ("??", "31", False), ("  ", "45", False)):
+            s.check(f"the readers see the same display: {text!r} and {other!r}",
+                    decoder.digits_agree(text, other), want)
+        wrong = ["regular", "medium", "dry"]             # the model misses Sensing and Heating
+        placed = machine(FakeAI([("46", wrong)]))
+        st = poll(placed, garbled("46", pos))
+        s.check("(the frame's lit lights placed it)",
+                placed.reader.chosen.marks >= decoder.LOCK_MIN_MARKS, True)
+        s.check("an unread digit on a frame its lights placed: the model's display, the decoder's lights",
+                (st["display"], st["read_by"], st["state"]), ("46", "ai", "running"))
+        real_lock = decoder.light_lock
+        decoder.light_lock = lambda *a, **k: None        # as with too few lit lights to place the frame
+        try:
+            unplaced = machine(FakeAI([("46", wrong)]))
+            st = poll(unplaced, garbled("46", pos))
+        finally:
+            decoder.light_lock = real_lock
+        s.check("...where its lights could not place it, the model's lights as before",
+                (st["display"], st["read_by"], st["state"]), ("46", "ai", "ready"))
 
         # 0.8.4 - a misread that looks like a fault code mid-countdown asks the model
         # at once (2026-10-19: 30 read as "3U" - the top bar of the 0 missed - a letter

@@ -426,6 +426,20 @@ expects stands; when both or neither fit, a second model (if configured)
 breaks the tie by majority. The display Home Assistant gets is always the
 settled one; the **Read by** entity says which reader it came from.
 
+Between model reads (it is asked at most every 20 s while the decoder is
+unsure), a digit the decoder still cannot read is taken from the model's last
+answer and the digits it can read are kept: `?2` after the model's 34 is
+published as 32, read by `ai`. That holds only while the result is the model's
+answer, the minute after it, or up to 3 minutes under it, and only until the
+model is asked again; otherwise the `?` is published and **Reader** says
+`misread` (0.10.2).
+
+The model's lit indicators are used only while the decoder's own are in doubt:
+lost anchors, or an unreadable display on a frame whose lit lights could not
+place it. When the lights placed the frame and the two readers agree on every
+digit the decoder read, the decoder's lights stand (0.10.2) - a model is much
+better at two large digits than at thirty small lights.
+
 ```yaml
 ai:
   provider: home_assistant              # or openai_compatible, or none
@@ -557,6 +571,9 @@ The same is available on request, over ingress like the rest of the Web UI:
   calibration to it to check that one without saving it.
 - `api/fit/<id>` — each digit segment box that reads its frames narrowly,
   tried up to 4 px either way and moved where it reads them most squarely.
+  A place is judged with a pixel of play (0.10.2): by the worst of itself and
+  the places 1 px around it, so a box lands on its bar and not on an edge the
+  saved frames happen to clear - the panels creep about a pixel during a load.
   Only segments seen both lit and dark move. Returns the moves, the check
   before and after, and the whole proposed calibration — it saves nothing; to
   use it, save that calibration through the tool or `api/calibration/<id>`.

@@ -797,6 +797,55 @@ def run(s=None):
         s.check("every frame still reads after the fit", after["read"], after["frames"])
         s.check("fit saves nothing", json.load(open(offpath)) == off, True)
 
+        # ---- ...and a box on the edge of its bar, onto it (0.10.2) ---------
+        # Digit 1's top bar box 6 px high: six of its ten sampled rows are still on
+        # the bar, so every saved frame reads - and with the panel one pixel lower
+        # the bar reads dark. On the real TR7 (2026-11-30) a fit made mid-load read
+        # every saved frame, and the next load crept a pixel: "3x" read "?x".
+        # (The bar is redrawn into a PNG so its edge is sharp to the pixel.)
+        edgedir = os.path.join(tmp, "fitedge")
+        edge = json.loads(json.dumps(bare))
+        edge["digits"][0]["segments"]["a"]["rect"][1] -= 6
+        store = decoder.FrameStore(edgedir, 50, "dr7")
+        reader = decoder.Reader(decoder.Calibration(data=edge, quiet=True), "u",
+                                ("cycle", "temp", "dryness"), "dr7")
+        for t in ("24", "32", "16", "40", "75"):         # the bar seen lit (2, 3, 7) and dark (1, 4)
+            png = dimmed(t, 0, "a", 235 if t[0] in "237" else 26)
+            reader.expect = set()
+            cap = reader._decode(png, Image.open(io.BytesIO(png)).convert("RGB"))
+            store.save(cap, "sample", label=t, source="test")
+
+        def a_pixel_lower(data):
+            """the saved frames read with the panel one pixel lower: every digit box one pixel high"""
+            moved = json.loads(json.dumps(data))
+            for dg in moved["digits"]:
+                for spec in dg["segments"].values():
+                    spec["rect"][1] -= 1
+            rep = decoder.check_frames(decoder.Calibration(data=moved, quiet=True), edgedir)
+            return rep["read"], rep["frames"]
+
+        before = decoder.check_frames(decoder.Calibration(data=edge, quiet=True), edgedir)
+        s.check("a box on the edge of its bar reads every saved frame",
+                (before["read"], before["frames"]), (5, 5))
+        s.check("...but not with the panel a pixel lower", a_pixel_lower(edge), (2, 5))
+        play = decoder.FIT_PLAY
+        decoder.FIT_PLAY = 0
+        try:
+            s.check("judged only where it sits (before 0.10.2), a fit sees nothing to move",
+                    decoder.fit_digits(edge, edgedir)[1], [])
+        finally:
+            decoder.FIT_PLAY = play
+        fitted, moves = decoder.fit_digits(edge, edgedir)
+        s.check("judged with a pixel of play, the box on the edge moves",
+                [m["segment"] for m in moves], ["digit 1 a"])
+        s.check("...down onto its bar", moves[0]["by"][1] >= 1 if moves else None, True)
+        s.check("...its margin before is the one a pixel off (the wrong side of its cut)",
+                moves[0]["margin_before"] < 0 < moves[0]["margin_after"] if moves else None, True)
+        after = decoder.check_frames(decoder.Calibration(data=fitted, quiet=True), edgedir)
+        s.check("every saved frame still reads", (after["read"], after["frames"]), (5, 5))
+        s.check("...and with the panel a pixel lower", a_pixel_lower(fitted), (5, 5))
+        s.check("a calibration on its bars is left alone", decoder.fit_digits(bare, edgedir)[1], [])
+
         # ---- keep_frames caps the folder; 0 turns saving off --------------
         small = decoder.FrameStore(os.path.join(tmp, "cap"), 2, "dr7")
         for t in ("14", "12", "16"):

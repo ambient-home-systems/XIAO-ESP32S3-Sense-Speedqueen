@@ -133,6 +133,28 @@ Don't re-litigate these without new evidence:
   the light. The zero is the median saved FRAME (where it was read), the same
   zero fit_digits uses - 0.10.0 used the median light and left lights and
   digits ~3 px apart, so the next lock moved the panel off the digits.
+- **A fit leaves a pixel of play; a read between model answers keeps the
+  model's digit (0.10.2).** Both from one TR7 load on 2026-11-30. A fit made
+  mid-load read every saved frame and left the tens digit's top bar box on
+  the edge of its bar; the next load sat a pixel off (the panels creep about
+  that much while running, under the lock's LOCK_MIN_MOVE) and "3x" read "?x"
+  for four minutes. So `fit_digits` judges a place by the worst of itself and
+  the places FIT_PLAY px around it - frames from one moment say nothing about
+  the next pixel. And `fuse()` holds the model's display over a "?" between
+  model reads (`fill_unread`: the digits the decoder read are kept, and the
+  result must be the held display, its next minute, or at most AI_HOLD_DROP
+  under it). This is not smoothing: the unread digit is a model's reading of
+  this countdown, at most one AI_UNSURE_GAP old, and it ends the moment the
+  read digits stop fitting or the model has no answer. With no AI reader a
+  "?" still goes out at once - holding stays Home Assistant's job.
+- **The model reads digits; the decoder reads lights (0.10.2).** On the same
+  load the model named a wrong light on 6 reads of 8, and because the display
+  had a "?" its lights replaced the decoder's on 5 of them (Rinse shown during
+  the wash, Heavy Duty for Perm Press, Light soil for Medium).
+  The model's lights are for a panel the decoder has lost: lost anchors, or a
+  frame the light lock could not place. Where the lock placed the frame and
+  the readers agree on every digit the decoder read, they are looking at the
+  same panel in the same place, and the decoder's lights stand.
 - **An unknown pattern may be read through one borderline segment; nothing
   more.** Real misreads (18 DR7 and 5 TR7 frames, 2026-10-12) were one box a
   few px off its bar reading within a few levels of its cut. `RESOLVE_BAND`
