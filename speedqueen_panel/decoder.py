@@ -248,6 +248,13 @@ LABEL_WITHIN = 300
 FIT_REACH = 4
 FIT_MIN_GAIN = 3.0
 FIT_WEAK = 0.2
+# A box is judged with FIT_PLAY px of play (0.10.2): by the worst of where it sits and that far any way.
+# The panels creep about a pixel in the camera frame while a load runs, less than the light lock acts on
+# (LOCK_MIN_MOVE). On 2026-11-30 a TR7 fit made 20 minutes into a load read every saved frame, and on the
+# next load the top bar of the tens digit sat on the edge of its box: "3x" read as "?x" for four minutes
+# and needed a closer look for seven more. A box that only reads where the frames happen to sit is on an
+# edge; one that still reads a pixel over is on its bar. 0 = judge it where it sits, as before 0.10.2.
+FIT_PLAY = 1
 
 # Slanted segment boxes (rect_median). A seven-segment display is usually
 # italic - on the real DR7 and TR7 the bars lean about 10 degrees - and an
@@ -1211,6 +1218,7 @@ class Capture:
         self.offset = reader.offset
         self.hidden = bool(crowded(reader.exclusive, result[1]))
         self.settled = False         # a closer look agreed with it (see _confirm)
+        self.marks = reader.lock_marks   # lit lights that placed this frame (0 = the lock found none)
 
 
 def crowded(exclusive, leds):
@@ -1245,6 +1253,7 @@ class Reader:
         # use, and whether they moved it since the reference picture was saved.
         self.lock_reach = lock_reach(cal.leds, cal.radius)
         self.lock_hist = []
+        self.lock_marks = 0                 # how many lit lights placed the frame _sample() last read (0.10.2)
         self.lights = None
         self.lights_ok_at = None
         self.lights_moved = False
@@ -1373,6 +1382,7 @@ class Reader:
         tf, anchor_ok = self._align(lum) if anchors else (Transform(), True)
         # 0.10.0: read where the lit lights say the panel is (lock=True on live reads and saved-frame checks)
         adopt = None
+        self.lock_marks = 0
         if lock and self.cal.leds:
             shift, adopt = self._lock(plane, tf)
             if shift != (0.0, 0.0):
@@ -1477,6 +1487,7 @@ class Reader:
         got = light_lock(plane, spots, max(2.0, tf.length(self.cal.radius)), self.lock_reach)
         if got is None:
             return (0.0, 0.0), None
+        self.lock_marks = got["marks"]
         self.lights = dict(got, dx=round(got["dx"], 1), dy=round(got["dy"], 1), at=time.time())
         self.lock_hist = (self.lock_hist + [(got["dx"], got["dy"])])[-LOCK_HISTORY:]
         if math.hypot(got["dx"], got["dy"]) < LOCK_MIN_MOVE:
@@ -2317,8 +2328,11 @@ def fit_digits(data, folder, exclusive=(), name=""):
     seen lit would drift to the brightest spot nearby, or off its bar if only
     ever dark. Each is tried up to FIT_REACH px either way and moves where its
     narrowest margin against the cut is widest, if that gains FIT_MIN_GAIN
-    levels and no frame reads worse. Nothing is saved: the result is a
-    proposal for the calibration tool or the save endpoint.
+    levels and no frame reads worse. Since 0.10.2 a place is judged with
+    FIT_PLAY px of play - by the worst of itself and the places around it - so
+    a box ends up on its bar rather than on the edge the saved frames happen
+    to clear; the margins in a move are those. Nothing is saved: the result is
+    a proposal for the calibration tool or the save endpoint.
     """
     import copy
     data = copy.deepcopy(data)
@@ -2393,13 +2407,30 @@ def fit_digits(data, folder, exclusive=(), name=""):
             worst = min(worst, m)
         return right, worst
 
+    play = [(jx, jy) for jy in range(-FIT_PLAY, FIT_PLAY + 1) for jx in range(-FIT_PLAY, FIT_PLAY + 1)]
     for _ in range(2):
         for k, spec in enumerate(specs):
             states = {w[k] for w in wants}
             if states != {"0", "1"}:
                 continue
             x, y, w, h = spec["rect"]
-            base = judge(k, [v[k] for v in vals])
+            lean = leans[k // n_seg]
+            seen = {(0, 0): judge(k, [v[k] for v in vals])}
+
+            def here(dx, dy):
+                """judge() with the box moved (dx, dy) - each place sampled once"""
+                if (dx, dy) not in seen:
+                    seen[(dx, dy)] = judge(k, [rect_median(p, (x + dx, y + dy, w, h), slant=lean)
+                                               for p in planes])
+                return seen[(dx, dy)]
+
+            def loose(dx, dy):
+                """...and with FIT_PLAY px of play: the fewest frames read right and the narrowest
+                margin among that place and the ones around it"""
+                around = [here(dx + jx, dy + jy) for jx, jy in play]
+                return min(a[0] for a in around), min(a[1] for a in around)
+
+            base = loose(0, 0)
             if base[0] == len(vals) and base[1] >= weak:
                 continue
             best, best_at = base, (0, 0)
@@ -2407,9 +2438,9 @@ def fit_digits(data, folder, exclusive=(), name=""):
                 for dx in range(-FIT_REACH, FIT_REACH + 1):
                     if not dx and not dy:
                         continue
-                    column = [rect_median(p, (x + dx, y + dy, w, h), slant=leans[k // n_seg])
-                              for p in planes]
-                    score = judge(k, column)
+                    if here(dx, dy)[0] < seen[(0, 0)][0]:
+                        continue             # never to a place that reads fewer saved frames as they sit
+                    score = loose(dx, dy)
                     if (score[0], score[1]) > (best[0], best[1]) or (
                             score == best and abs(dx) + abs(dy) < sum(map(abs, best_at))):
                         best, best_at = score, (dx, dy)
@@ -2418,7 +2449,7 @@ def fit_digits(data, folder, exclusive=(), name=""):
                 dx, dy = best_at
                 spec["rect"] = [x + dx, y + dy, w, h]
                 for f, p in enumerate(planes):
-                    vals[f][k] = rect_median(p, tuple(spec["rect"]), slant=leans[k // n_seg])
+                    vals[f][k] = rect_median(p, tuple(spec["rect"]), slant=lean)
                 key = f"digit {k // n_seg + 1} {SEG_ORDER[k % n_seg]}"
                 done = next((m for m in moves if m["segment"] == key), None)
                 if done:                     # moved again on the second pass
@@ -2498,6 +2529,10 @@ AI_CHECKS_DIR = "checks"
 AI_CHECKS_KEEP = 300
 AI_CHECKS_DAYS = 7
 AI_STREAK_REGISTER = 2        # model answers adopted in a row before the panel is placed again
+# 0.10.2: a digit the decoder cannot read is taken from the model's last answer between model reads, while
+# the digits it does read put the display at that answer, the minute after it, or at most this many
+# minutes under it (a TR7 re-estimates by a minute or three while it fills) - see fill_unread
+AI_HOLD_DROP = 3
 # The "AI reader" switch (0.8.2): Home Assistant can turn the model off without
 # touching the add-on's options or restarting it. Off is remembered across
 # restarts by this file in the add-on's own /data; the decoder reads alone.
@@ -2581,6 +2616,32 @@ def parse_json_object(text):
     except ValueError:
         return None
     return got if isinstance(got, dict) else None
+
+
+def fill_unread(text, held):
+    """A display with a digit that read as no glyph ("?"), completed from `held` - what a model read on
+    this countdown moments ago (0.10.2, see Machine.fuse). The digits the decoder did read are kept and the
+    unread ones come from `held`; the result stands only if it is `held` itself, the minute after it (see
+    expected()), or at most AI_HOLD_DROP minutes under it. None when no digit was read, when `held` is no
+    number, or when the digits that were read don't fit - a "?9" after a held 30 is 29, after a held 31 it
+    is nothing this can know."""
+    if (not held or len(text) != len(held) or "?" not in text or not held.strip().isdigit()
+            or all(ch == "?" for ch in text)):
+        return None
+    merged = "".join(h if t == "?" else t for t, h in zip(text, held))
+    for cand in [held] + sorted(expected(held) - {held}, reverse=True) + [merged]:
+        if not cand.strip().isdigit() or any(t not in ("?", c) for t, c in zip(text, cand)):
+            continue
+        if 0 <= int(held) - int(cand) <= AI_HOLD_DROP:
+            return cand
+    return None
+
+
+def digits_agree(text, other):
+    """Every character `text` read (anything but "?") stands at the same place in `other`, and it read at
+    least one: the two readers are looking at the same display."""
+    return (len(text) == len(other) and any(t != "?" for t in text)
+            and all(t in ("?", o) for t, o in zip(text, other)))
 
 
 def post_json(url, body, headers=None, timeout=AI_TIMEOUT):
@@ -3079,7 +3140,30 @@ class Machine:
         yet nothing counted as unsure: the held 49 stood for five minutes, until
         the next `every` read jumped it to 42. While a hold stands the decoder
         disagrees with it by definition, so the model is asked again after
-        AI_UNSURE_GAP like any other doubt."""
+        AI_UNSURE_GAP like any other doubt.
+
+        An unread digit is held too (0.10.2). On 2026-11-30 a washer's tens digit
+        read "?" for four minutes (its top bar on the edge of its box). The model
+        answered every time it was asked, but it is asked at most every
+        AI_UNSURE_GAP and the machine is read every 10 s: the reads in between
+        went out as "?2" and "?0" - no time remaining, reader "misread" - three
+        times in three minutes, 11 to 27 s each. So the model's display is now
+        held over a "?" as it is over a guessed digit, with the digits the
+        decoder does read kept (fill_unread): "?2" after the model's 34 is 32.
+        It lasts from one model answer to the next time the model is asked; if
+        the digits that were read don't fit, or the model then has no answer,
+        the "?" is published as before.
+
+        The model's lights only while the lights are in doubt (0.10.2). On the
+        same load the model named a wrong light on 6 of its 8 reads (Rinse for
+        Wash, Heavy Duty for Perm Press, Light soil for Medium, no water
+        temperature), and because the display had a "?" its lights replaced the
+        decoder's on 5 of them: Home Assistant showed Rinse for 20 s, thirteen
+        minutes before the rinse. A "?" is a digit box off its bar, not a lost
+        panel. When the lit lights placed this very frame (the light lock found
+        its marks) and every digit the decoder did read is in the model's
+        answer, both readers are looking at the same panel in the same place
+        and the decoder's lights stand."""
         prev = self.read_by
         self.read_by, self.ai_result = "panel", None
         ai, cap = self.ai, reader.chosen
@@ -3089,8 +3173,12 @@ class Machine:
         unsure = ("?" in text or reader.held or not anchor_ok
                   or (reader.counting and text not in reader.expect))
         active = interpret(self.profile, leds, text)["active"]
-        hold = self.ai_hold
-        if hold and (not active or not resolved or text in expected(hold)):
+        hold, ticked = self.ai_hold, False
+        if hold and active and "?" in text and not resolved:
+            was = hold
+            hold = self.ai_hold = fill_unread(text, hold)       # 0.10.2: None if what was read doesn't fit
+            ticked = bool(hold) and hold != was and hold in expected(was)
+        elif hold and (not active or not resolved or text in expected(hold)):
             hold = self.ai_hold = None
         unsure = unsure or bool(hold)
         now = time.monotonic()
@@ -3104,8 +3192,10 @@ class Machine:
                or (unsure and gap >= (AI_UNSURE_GAP if busy else AI_IDLE_GAP)))
         if not due:
             if hold:
-                # the decoder is guessing a digit the model already corrected:
-                # keep the model's display (and its countdown) until it is asked again
+                # the decoder is guessing a digit the model already corrected (or, 0.10.2,
+                # cannot read one): keep the model's display (and its countdown) until it is asked again
+                if ticked:
+                    reader.ticked_at = now                  # the digits that were read moved it a minute on
                 reader.last_clean, reader.held = hold, False
                 self.read_by = "ai"
                 return leds, hold, True
@@ -3117,6 +3207,8 @@ class Machine:
         res = ai.read(self.id, self.profile, names, cap.jpeg)
         self.ai_result = res
         if res is None or "?" in res["display"]:
+            if "?" in text:
+                self.ai_hold = None         # an unread digit is held from one model answer to the next, no longer
             return leds, text, False
         a = res["display"]
         if a == text:
@@ -3144,15 +3236,19 @@ class Machine:
             self.ai_streak, self.ai_hold = 0, None
             return leds, text, False
         self.read_by = "ai"
-        self.ai_hold = choice if resolved and choice.strip() and "?" not in choice else None
+        guessed = resolved or "?" in text       # 0.10.2: an unread digit is held like a guessed one
+        self.ai_hold = choice if guessed and choice.strip() and "?" not in choice else None
         self.ai_streak += 1
         log.info("[%s] Display %r taken from the AI reader (decoder read %r)", self.id, choice, text)
         if self.ai_streak >= AI_STREAK_REGISTER:
             reader.last_register = float("-inf")            # place the panel again
             reader.next_realign = 0.0
         if not anchor_ok or "?" in text or self.ai_streak >= AI_STREAK_REGISTER:
-            lit = set(res["lit"])
-            leds = {name: {**info, "on": name in lit} for name, info in leds.items()}
+            # 0.10.2: not while this frame's own lit lights placed it and the two readers agree on
+            # every digit the decoder read - then a digit is in doubt, not where the lights are
+            if not (anchor_ok and getattr(cap, "marks", 0) and digits_agree(text, choice)):
+                lit = set(res["lit"])
+                leds = {name: {**info, "on": name in lit} for name, info in leds.items()}
         if choice.strip() and "?" not in choice:
             if choice != reader.last_clean and choice in reader.expect:
                 reader.ticked_at = now

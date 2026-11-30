@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.10.2
+
+Three fixes from one washer load (2026-11-30). A fit made 20 minutes into
+the previous load read every saved frame; on this load the panel sat about a
+pixel off in the camera frame, the top bar of the tens digit landed on the
+edge of its box, and "3x" read as "?x" for four minutes.
+
+- **A digit the decoder cannot read is held between model reads.** With an AI
+  reader configured, the model answered every time it was asked - but it is
+  asked at most every 20 s while the machine is read every 10, and the reads
+  in between were published as `?2` and `?0`: no time remaining, Reader
+  `misread`, three times in three minutes for 11 to 27 s each. The model's
+  display is now held over a `?` the way it already was over a guessed digit,
+  keeping the digits the decoder does read: `?2` after the model's 34 is 32.
+  The result must be the model's answer, the minute after it, or at most 3
+  minutes under it (a TR7 re-estimates while it fills) - `?9` after 30 is 29,
+  `?8` after 30 is not known and goes out as `?8` as before. It lasts from
+  one model answer to the next time the model is asked, and ends if the model
+  then has no answer. Without an AI reader nothing changes: a `?` is still
+  published at once, for Home Assistant's own hold to cover.
+- **The model's lights only while the lights are in doubt.** While a display
+  had a `?`, the model's lit indicators replaced the decoder's on every read
+  it settled. On this load the model named a wrong light on 6 of its 8 reads,
+  and 5 of those were published: Heavy Duty for Perm Press, Light soil for
+  Medium, no water temperature, and Rinse for Wash - Home Assistant showed
+  Rinse for 20 s, thirteen minutes before the rinse.
+  A `?` is a digit box off its bar, not a lost panel: when the lit lights
+  placed that very frame (the light lock found its marks) and every digit the
+  decoder did read is in the model's answer, the decoder's lights now stand.
+  With lost anchors, lights the lock could not place, or digits that differ,
+  the model's lights are used as before.
+- **The digit fit leaves a pixel of play.** `api/fit/<id>` judged each box
+  where it sat on the saved frames, so a box on the edge of its bar - reading
+  every saved frame, and nothing a pixel over - counted as fine and stayed.
+  Each place is now judged by the worst of itself and the places 1 px around
+  it (`FIT_PLAY`), so a box moves onto its bar rather than to wherever the
+  saved frames happen to clear. The panels creep about a pixel during a load,
+  less than the light lock acts on (2 px). A move's `margin_before` /
+  `margin_after` are the margins with that play, and a box never moves to a
+  place that reads fewer saved frames as they sit.
+
 ## 0.10.1
 
 - **The light fit takes its zero from the saved frames, not the median
