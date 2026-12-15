@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.10.3
+
+From one dryer load (2026-12-15): Time Dry on High, the first load with those
+two lights lit. For the whole load the display read right on 22 of the 146
+frames it saved, the model was asked on most reads, and "5U" went out as a
+fault four times. Nothing had moved. Those two lights had never been on a
+saved frame, so no fit had moved them off their hand-placed spots - 2 px right
+and 3-4 px below their glow. With Heating, which a fit had placed, they were
+the three lit lights; the median was theirs, it said the panel sat where it
+was being read, and it sat 3-4 px away. The lights "confirmed" the wrong
+placement, which also kept the reference match from correcting it.
+
+- **Placed lights decide where the panel is.** A light the fit has measured on
+  at least 3 saved frames is marked `"placed": true` in the calibration. While
+  a placed light is lit, the lock takes its shift from the placed lights alone;
+  a lit light that is not placed still counts toward the three lights from two
+  groups a lock needs (within 8 px of where the placed ones put it), but has no
+  say in where. A calibration with no placed light, or a read with none of
+  them lit, works as before: every lit light has a say. Replayed on that
+  load's frames with the calibration as it was and Heating and Cooling marked:
+  137 of 146 read right, 142 with a borderline segment resolved (was 22 / 119).
+- **A lit light that is not placed is read where it glows.** With the panel
+  placed by the others, a spot 4-6 px off would sample the edge of its own
+  light; the lock already found the glow, so the light is read there. The log
+  names such lights once per calibration load
+  (`Lit, but no fit has placed them yet: high -1, -4, time_dry -2, -3 px ...`),
+  and **Panel offset**'s `lights` attribute has `placed`: how many of the
+  lights that placed the last read are placed ones.
+- **The fit moves the new lights to the placed ones, not the other way round.**
+  `api/fit/<id>` measures every light against the placed lights of each frame
+  and keeps those as the zero, and its digit fit reads each saved frame where
+  its placed lights put it. On that load's frames 0.10.2 proposed moving
+  Heating, Cooling and all 14 segment boxes onto the two unplaced lights (the
+  boxes 1.9 px right and 3.1 px down on average) - reading that load, and no
+  other cycle. With Heating and Cooling marked it proposes Time Dry by -1.9,
+  -3.2 and High by -1.3, -3.9, leaves Heating and Cooling, and tunes the
+  boxes one by one where Heating puts the frames (0.8 and 0.6 px on average,
+  no common shift); both proposals read 142 of the 146. Every light the fit measures
+  comes back placed, moved or not, so the first fit after this update marks
+  the lights on the saved frames (the frames are the zero for that one, as
+  before).
+- **The calibration tool** keeps `placed` on a light it does not move and
+  drops it from one that is moved by hand (or carried along by a corner
+  move): the next fit places it again.
+
 ## 0.10.2
 
 Three fixes from one washer load (2026-11-30). A fit made 20 minutes into

@@ -396,6 +396,25 @@ frame, the same reference the digit fit uses),
 alongside its digit-box proposals. Nothing is saved: post the returned
 `calibration` to `api/calibration/<id>` to apply it.
 
+Since 0.10.3 every light a fit has measured is marked `"placed": true` in the
+calibration, and the placed lights are what the panel is placed by. While one
+of them is lit, the shift is theirs alone: a lit light no fit has placed yet -
+the cycle nobody had run before - still counts toward the three lit lights a
+lock needs, but cannot pull the panel to its hand-placed spot, and is itself
+read where it glows. The log names it once:
+
+```
+[dr7] Lit, but no fit has placed them yet: high -1, -4, time_dry -2, -3 px from where the placed lights put the panel. It is read by the placed lights alone; api/fit/dr7 proposes a spot for a light once 3 saved frames show it lit
+```
+
+A fit then moves that light to the placed ones (they are its zero, and the
+digit fit reads each saved frame where its placed lights put it). **Panel
+offset**'s `lights` attribute shows `placed`: how many of the lights behind
+the last lock were placed ones (0 = no placed light was lit, every lit light
+had a say). A calibration from before 0.10.3 has no placed light until its
+next saved fit, and works as it did. Moving a light in the calibration tool
+drops its mark.
+
 ### Editing a calibration after the camera moved
 
 The reader copes with a moved camera, but the calibration file still holds the

@@ -245,6 +245,115 @@ def _run(s, decoder, tool):
                  moves and all(round(mv["by"][0]) == -3 and abs(mv["by"][1]) < 1 for mv in moves))
         s.check("fit_lights: no frames, no moves", decoder.fit_lights(cal, os.path.join(tmp, "none"))[1], [])
 
+        # --- 0.10.3: placed lights - the lights a fit has measured are what the panel is placed by --------
+        # light_lock alone: three lit lights from three groups, the panel 4 px right / 3 px down of the read.
+        # Two were set by hand 3 px right / 4 px below their glow, so they find it only 1, -1 away.
+        plane = np.zeros((120, 200), dtype=np.float32)
+        yy, xx = np.ogrid[0:120, 0:200]
+        glow = {"a": (40, 40), "b": (100, 40), "c": (160, 80)}
+        for gx, gy in glow.values():
+            plane[(xx - gx) ** 2 + (yy - gy) ** 2 <= 36] = 240.0
+
+        def spots(off, placed):
+            return [(n, f"g{n}", glow[n][0] - off[n][0], glow[n][1] - off[n][1], 110, n in placed) for n in glow]
+
+        camps = {"a": (3, 2), "b": (1, -1), "c": (1, -1)}
+        got = decoder.light_lock(plane, spots(camps, ()), 6, 10)
+        s.truthy("no placed light: the median of all three decides, as before",
+                 got and abs(got["dx"] - 1) <= 0.5 and abs(got["dy"] + 1) <= 0.5 and got["placed"] == 0)
+        got = decoder.light_lock(plane, spots(camps, ("a",)), 6, 10)
+        s.truthy("one placed light lit: its shift is the panel's",
+                 got and abs(got["dx"] - 3) <= 0.5 and abs(got["dy"] - 2) <= 0.5)
+        s.check("...the other two still count as marks", got and (got["marks"], got["placed"]), (3, 1))
+        s.check("...and are named as astray", got and sorted(got["astray"]), ["b", "c"])
+        s.truthy("...by how far", got and all(abs(v[0] + 2) <= 0.5 and abs(v[1] + 3) <= 0.5
+                                              for v in got["astray"].values()))
+        got = decoder.light_lock(plane, spots(camps, ("b", "c")), 6, 10)
+        s.truthy("two placed lights agree: the unplaced one has no say",
+                 got and abs(got["dx"] - 1) <= 0.5 and got["placed"] == 2 and list(got["astray"]) == ["a"])
+        far = {"a": (-5, -4), "b": (5, 4), "c": (0, 0)}
+        s.check("placed lights in two camps: no lock", decoder.light_lock(plane, spots(far, ("a", "b")), 6, 10), None)
+        lone = {"a": (-5, -5), "b": (4, 4), "c": (4, 3)}          # b, c more than LOCK_UNPLACED from a
+        s.check("unplaced lights too far from the placed one do not vouch for it",
+                decoder.light_lock(plane, spots(lone, ("a",)), 6, 10), None)
+        s.check("five-element spots (no placed flag) still work",
+                (decoder.light_lock(plane, [sp[:5] for sp in spots(camps, ())], 6, 10) or {}).get("marks"), 3)
+
+        # the 2026-12-15 dryer load, on a TR7: a cycle and a temperature never lit before sit 2 px right / 3 px
+        # above their glow in the file; Wash is where a fit put it. The camera has crept 3 px right, 4 px up.
+        NEW = ("heavy_duty", "temp_hot_cold")
+        load = ["heavy_duty", "temp_hot_cold", "wash"]
+
+        def by_hand(ex, ey, placed):
+            out = json.loads(json.dumps(cal))
+            for led in out["leds"]:
+                if led["name"] in NEW:
+                    led["x"] += ex
+                    led["y"] += ey
+                elif placed:
+                    led["placed"] = True
+            return out
+
+        crept = frame(pos, load, "49", dx=3, dy=-4)
+        hand, marked = by_hand(2, -3, False), by_hand(2, -3, True)
+        r = decoder.Reader(decoder.Calibration(data=hand, quiet=True), None, (), "tr7")
+        for _ in range(3):
+            sample(decoder, r, crept)
+        s.check("before: the two hand-set lights outvote Wash - the panel stays where it is not", r.offset, (0, 0))
+        s.truthy("before: ...and the lights call that placement confirmed", r.lights_fresh() and not r.lights_disagree())
+        cm = decoder.Calibration(data=marked, quiet=True)
+        r = decoder.Reader(cm, None, (), "tr7")
+        _, leds, text, _, _ = sample(decoder, r, crept)
+        s.truthy("placed: Wash alone gives the shift", r.lights and r.lights["placed"] == 1
+                 and abs(r.lights["dx"] - 3) <= 1 and abs(r.lights["dy"] + 4) <= 1)
+        s.check("placed: the two new lights are reported astray", sorted((r.lights or {}).get("astray", {})), sorted(NEW))
+        s.check("placed: the read is right", (lit_names(leds), text), (sorted(load), "49"))
+        sample(decoder, r, crept)
+        s.check("placed: two reads move the placement to the panel", r.offset, (3, -4))
+        r = decoder.Reader(cm, None, (), "tr7")
+        for _ in range(2):
+            _, leds, text, _, _ = sample(decoder, r, frame(pos, RUNNING, "49", dx=6, dy=-5))
+        s.check("a load of placed lights only: placed as ever", (r.offset, text, lit_names(leds)), ((6, -5), "49", sorted(RUNNING)))
+        # set further off by hand (5 px right, 4 px up) and the panel 6, -5 away: read at Wash's shift the two
+        # spots would sit 6 px from their glow - each is read where the lock found it instead
+        r = decoder.Reader(decoder.Calibration(data=by_hand(5, -4, True), quiet=True), None, (), "tr7")
+        _, leds, text, _, _ = sample(decoder, r, frame(pos, load, "49", dx=6, dy=-5))
+        s.check("a light 6 px off its glow is still read lit", lit_names(leds), sorted(load))
+        _, leds, _, _, _ = sample(decoder, r, frame(pos, ["wash"], "49", dx=6, dy=-5))
+        s.check("...and not once it is dark (one lit light: no lock, nothing astray)", lit_names(leds) in ([], ["wash"]), True)
+
+        # the fits on that load's saved frames (all saved while the panel was read 3, -4 px off)
+        folder3 = os.path.join(tmp, "newload")
+        os.makedirs(folder3)
+        for i in range(4):
+            with open(os.path.join(folder3, f"2026121{i}-130000.000-resolved.jpg"), "wb") as fh:
+                fh.write(crept)
+            with open(os.path.join(folder3, f"2026121{i}-130000.000-resolved.json"), "w") as fh:
+                json.dump({"kind": "resolved", "read": "49", "label": "49"}, fh)
+        moves = decoder.fit_lights(hand, folder3)[1]
+        s.check("before: fit_lights moved the one right light onto the two wrong ones",
+                [mv["indicator"] for mv in moves], ["wash"])
+        fitted, moves = decoder.fit_lights(marked, folder3)
+        s.check("placed: fit_lights moves the two new lights", sorted(mv["indicator"] for mv in moves), sorted(NEW))
+        s.truthy("placed: ...back onto their glow", moves and all(
+            abs(mv["by"][0] + 2) <= 1 and abs(mv["by"][1] - 3) <= 1 for mv in moves))
+        s.check("placed: ...and marks them placed",
+                sorted(l["name"] for l in fitted["leds"] if l["name"] in NEW and l.get("placed")), sorted(NEW))
+        s.check("placed: ...and the input is left alone", [l for l in marked["leds"] if l["name"] in NEW and l.get("placed")], [])
+        seen = {}
+        for lit, _, _ in loads:
+            for n in lit:
+                seen[n] = seen.get(n, 0) + 1
+        s.check("a first fit marks every light it measured, moved or not",
+                sorted(l["name"] for l in decoder.fit_lights(cal, folder)[0]["leds"] if l.get("placed")),
+                sorted(n for n, k in seen.items() if k >= decoder.FIT_LIGHT_FRAMES))
+        s.check("...and leaves the calibration it was given unmarked", [l for l in cal["leds"] if l.get("placed")], [])
+        after = decoder.check_frames(cm, folder3)
+        s.check("placed: every saved frame of the load reads right", (after["read"], after["frames"]), (4, 4))
+        box = lambda mv: not mv["segment"].endswith("slant") and max(abs(v) for v in mv["by"]) >= 2  # noqa: E731
+        s.check("placed: the digit fit reads the frames where Wash puts them and moves no box",
+                [mv for mv in decoder.fit_digits(marked, folder3)[1] if box(mv)], [])
+
         # --- end to end: polls publish the right lights and the lights' placement -----
         frames = [frame(pos, RUNNING, "49", dx=6, dy=-5)]
         decoder.fetch = lambda url, timeout=10: frames[0]
@@ -258,6 +367,7 @@ def _run(s, decoder, tool):
         lights = (st.get("panel") or {}).get("lights") or {}
         s.check("poll 1: lights reported", (round(lights.get("dx", 0)), round(lights.get("dy", 0)),
                                              lights.get("marks")), (6, -5, 5))
+        s.check("poll 1: none of them placed by a fit yet", lights.get("placed"), 0)
         m.poll(client, False)
         st = client.last_json("tr7/panel/state")
         s.check("poll 2: placement moved by the lights", (st["panel"]["dx"], st["panel"]["dy"]), (6, -5))
