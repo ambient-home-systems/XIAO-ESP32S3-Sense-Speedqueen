@@ -133,6 +133,24 @@ Don't re-litigate these without new evidence:
   the light. The zero is the median saved FRAME (where it was read), the same
   zero fit_digits uses - 0.10.0 used the median light and left lights and
   digits ~3 px apart, so the next lock moved the panel off the digits.
+- **Only lights a fit has placed decide where the panel is (0.10.3).** A
+  light `fit_lights` has measured on FIT_LIGHT_FRAMES saved frames carries
+  `"placed": true` in the calibration (decoder-owned; the tool keeps it and
+  drops it from a light moved by hand). While a placed light is lit,
+  `light_lock` takes the shift from the placed lights alone; the others only
+  count as marks (within LOCK_UNPLACED px) and are read where the lock found
+  their glow (`astray`). `fit_lights` then uses the placed lights as the zero
+  and `fit_digits` reads each saved frame where its placed lights put it
+  (`labeled_planes(place=True)`). Why: on 2026-12-15 a DR7 ran Time Dry on
+  High for the first time. Those two lights had never been on a saved frame,
+  sat 2 / 3-4 px off their glow, and with Heating were the three lit lights:
+  the median was theirs, the lock called a placement 3-4 px off "confirmed"
+  (which also blocks the reference match), and 22 of 146 saved frames read
+  right. `api/fit` on those frames then proposed moving Heating, Cooling and
+  every segment box onto the two wrong lights. With no placed light in the
+  file, or none lit, everything works as in 0.10.2 - do not make an unmarked
+  calibration lock less than it did. Any cycle, temperature or option light
+  not yet on three saved frames is in the same position until a fit places it.
 - **A fit leaves a pixel of play; a read between model answers keeps the
   model's digit (0.10.2).** Both from one TR7 load on 2026-11-30. A fit made
   mid-load read every saved frame and left the tens digit's top bar box on

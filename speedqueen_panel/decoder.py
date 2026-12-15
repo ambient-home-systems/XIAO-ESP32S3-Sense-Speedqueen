@@ -192,6 +192,21 @@ LOCK_TRUST = 12
 # saving stays deliberate.
 FIT_LIGHT_FRAMES = 3      # 0.10.1: lights move to where the median saved frame shows them (see fit_lights)
 FIT_LIGHT_MIN = 1.5
+# Placed lights (0.10.3). A light a fit has measured on FIT_LIGHT_FRAMES saved frames carries "placed": true in
+# the calibration, and from then on the placed lights are what everything is placed by: while one is lit, the
+# lock takes its shift from the placed lights alone and the others only vouch that a panel is lit (within
+# LOCK_UNPLACED px of it - by hand they sat 3-6 px off); fit_lights measures every light against the placed
+# ones and leaves those where they are; the digit fit reads each saved frame where its placed lights put it.
+# Why: on 2026-12-15 a DR7 ran Time Dry on High for the first time. Those two lights had never been lit on a
+# saved frame, so no fit had moved them off their hand-placed spots, 2 px right and 3-4 px below their glow.
+# With Heating - placed, and right - they were the three lit lights, the median was theirs, and it said the
+# panel sat where it was being read while it was 3-4 px away: the lights "confirmed" a wrong placement for the
+# whole load, kept the reference match from correcting it, and the display read right on 22 of 146 saved
+# frames. The same frames read 142 of 146 with only those two lights moved. A calibration with no placed
+# light yet, or a read with none of them lit, works as before: every lit light has a say.
+# A lit light that is not placed is itself read where the lock found its glow on that frame ("astray" in the
+# lock's answer), so a spot a few px off does not sample the edge of its own light.
+LOCK_UNPLACED = 8.0
 
 # Reading through one borderline segment (resolve_digit). On the real panels
 # nearly every "?" was one segment box sitting a few px off its bar, so that it
@@ -1071,11 +1086,13 @@ def locate_light(plane, x, y, r, reach):
 def light_lock(plane, spots, r, reach):
     """Where the lit lights say the panel is, relative to where it is being read (see LOCK_*).
 
-    spots: (name, group, x, y, threshold) where each light is read now. Returns {"dx", "dy", "marks",
-    "seen", "names"} - the mean shift of the lights that agree - or None when too few lights are lit
-    or they don't agree (a dark panel, a blocked view, a camera moved further than `reach`)."""
+    spots: (name, group, x, y, threshold[, placed]) where each light is read now. Returns {"dx", "dy", "marks",
+    "seen", "names", "placed", "astray"} - the shift of the lights that agree - or None when too few lights are
+    lit or they don't agree (a dark panel, a blocked view, a camera moved further than `reach`).
+    0.10.3: while a placed light is lit the shift is the placed lights' alone ("placed" = how many); "astray"
+    then maps each lit light no fit has placed yet to how far it sits from where they put it."""
     found = []
-    for name, group, x, y, threshold in spots:
+    for name, group, x, y, threshold, *rest in spots:
         got = locate_light(plane, x, y, r, reach)
         if got is None:
             continue
@@ -1083,18 +1100,31 @@ def light_lock(plane, spots, r, reach):
         level = disc_median(plane, cx, cy, r)
         if level < threshold + LOCK_MARGIN or level - floor < LOCK_MIN_CONTRAST:
             continue
-        found.append((name, group, cx - x, cy - y))
+        found.append((name, group, cx - x, cy - y, bool(rest and rest[0])))
     if len(found) < LOCK_MIN_MARKS:
         return None
-    mx = float(np.median([f[2] for f in found]))
-    my = float(np.median([f[3] for f in found]))
-    agree = [f for f in found if math.hypot(f[2] - mx, f[3] - my) <= LOCK_AGREE]
-    if (len(agree) < LOCK_MIN_MARKS or len(agree) < LOCK_MIN_SHARE * len(found)
-            or len({f[1] for f in agree}) < 2):
+    voters = [f for f in found if f[4]] or found
+    mx = float(np.median([f[2] for f in voters]))
+    my = float(np.median([f[3] for f in voters]))
+    agree = [f for f in voters if math.hypot(f[2] - mx, f[3] - my) <= LOCK_AGREE]
+    if len(agree) < LOCK_MIN_SHARE * len(voters):
+        return None
+    astray = {}
+    if voters is not found:
+        # the placed lights say where the panel is; a light no fit has placed only vouches that one is lit
+        rest = [f for f in found if not f[4]]
+        astray = {f[0]: (round(f[2] - mx, 1), round(f[3] - my, 1)) for f in rest
+                  if math.hypot(f[2] - mx, f[3] - my) >= LOCK_MIN_MOVE}
+        marks = agree + [f for f in rest if math.hypot(f[2] - mx, f[3] - my) <= LOCK_UNPLACED]
+    else:
+        marks = agree
+    if (len(marks) < LOCK_MIN_MARKS or len(marks) < LOCK_MIN_SHARE * len(found)
+            or len({f[1] for f in marks}) < 2):
         return None
     # the median, not the mean: a light no fit has placed yet can sit a few px off and still agree (0.10.1)
     return {"dx": float(np.median([f[2] for f in agree])), "dy": float(np.median([f[3] for f in agree])),
-            "marks": len(agree), "seen": len(found), "names": [f[0] for f in agree]}
+            "marks": len(marks), "seen": len(found), "names": [f[0] for f in marks],
+            "placed": len(agree) if voters is not found else 0, "astray": astray}
 
 
 def lock_reach(leds, radius):
@@ -1255,6 +1285,7 @@ class Reader:
         self.lock_hist = []
         self.lock_marks = 0                 # how many lit lights placed the frame _sample() last read (0.10.2)
         self.lights = None
+        self.astray_told = set()            # lit lights no fit has placed, already named in the log (0.10.3)
         self.lights_ok_at = None
         self.lights_moved = False
         # (reference image, the pose it was read at) - Machine loads it.
@@ -1382,7 +1413,7 @@ class Reader:
         tf, anchor_ok = self._align(lum) if anchors else (Transform(), True)
         # 0.10.0: read where the lit lights say the panel is (lock=True on live reads and saved-frame checks)
         adopt = None
-        self.lock_marks = 0
+        self.lock_marks = 0                 # > 0 below only when THIS frame's lights locked (self.lights is then its)
         if lock and self.cal.leds:
             shift, adopt = self._lock(plane, tf)
             if shift != (0.0, 0.0):
@@ -1390,8 +1421,13 @@ class Reader:
 
         leds = {}
         overlay = []
+        # 0.10.3: a lit light no fit has placed is read where this frame's lock found its glow - the placed lights
+        # put the panel, and a spot set by hand 4-6 px off would otherwise sample the edge of its own light
+        astray = (self.lights or {}).get("astray", {}) if lock and self.lock_marks else {}
         for led in self.cal.leds:
             x, y = tf.point(led["x"], led["y"])
+            if led["name"] in astray and math.hypot(*astray[led["name"]]) <= LOCK_UNPLACED:
+                x, y = x + astray[led["name"]][0], y + astray[led["name"]][1]
             r = max(2.0, tf.length(self.cal.radius))
             value = disc_median(plane, x, y, r)
             on = value >= led["threshold"]
@@ -1483,11 +1519,19 @@ class Reader:
         spots = []
         for led in self.cal.leds:
             x, y = tf.point(led["x"], led["y"])
-            spots.append((led["name"], led["group"], x, y, led["threshold"]))
+            spots.append((led["name"], led["group"], x, y, led["threshold"], bool(led.get("placed"))))
         got = light_lock(plane, spots, max(2.0, tf.length(self.cal.radius)), self.lock_reach)
         if got is None:
             return (0.0, 0.0), None
         self.lock_marks = got["marks"]
+        new = sorted(n for n in got["astray"] if n not in self.astray_told)
+        if new and self.url is not None:              # a live read (the saved-frame checks have no camera)
+            self.astray_told.update(new)
+            log.warning("[%s] Lit, but no fit has placed %s yet: %s px from where the placed lights put the "
+                        "panel. It is read by the placed lights alone; api/fit/%s proposes a spot for a light "
+                        "once %d saved frames show it lit", self.name, "them" if len(new) > 1 else "it",
+                        ", ".join(f"{n} {got['astray'][n][0]:+.0f}, {got['astray'][n][1]:+.0f}" for n in new),
+                        self.name, FIT_LIGHT_FRAMES)
         self.lights = dict(got, dx=round(got["dx"], 1), dy=round(got["dy"], 1), at=time.time())
         self.lock_hist = (self.lock_hist + [(got["dx"], got["dy"])])[-LOCK_HISTORY:]
         if math.hypot(got["dx"], got["dy"]) < LOCK_MIN_MOVE:
@@ -1504,17 +1548,21 @@ class Reader:
     def _adopt_lock(self, dx, dy, size):
         """Move the placement so the lights sit where the calibration has them: (dx, dy) straightened px,
         turned into camera-frame px through the straightening at the panel's centre."""
-        cx, cy = size[0] / 2.0, size[1] / 2.0
-        x0, y0 = to_frame(self.warp, cx, cy)
-        x1, y1 = to_frame(self.warp, cx + dx, cy + dy)
         was = self.placement_text()
-        frame_size = self.cal.size if self.cal.size and self.cal.size[0] else size
-        self.set_pose(pose_mul(pose_shift(x1 - x0, y1 - y0), self.pose), frame_size)
+        self.shift_pose(dx, dy, size)
         self.lights_ok_at = time.monotonic()
         self.lights_moved = True
         log.warning("[%s] The lit lights sit %+.1f, %+.1f px from where they were read (%d lights agree) - "
                     "placed at %s (was %s)", self.name, dx, dy,
                     (self.lights or {}).get("marks", 0), self.placement_text(), was)
+
+    def shift_pose(self, dx, dy, size):
+        """Read the panel (dx, dy) straightened px further on from now."""
+        cx, cy = size[0] / 2.0, size[1] / 2.0
+        x0, y0 = to_frame(self.warp, cx, cy)
+        x1, y1 = to_frame(self.warp, cx + dx, cy + dy)
+        frame_size = self.cal.size if self.cal.size and self.cal.size[0] else size
+        self.set_pose(pose_mul(pose_shift(x1 - x0, y1 - y0), self.pose), frame_size)
 
     def lights_fresh(self):
         """The lit lights confirmed the placement in use within LOCK_FRESH seconds."""
@@ -2146,11 +2194,14 @@ def frame_pose(cal, meta, size):
     return pose_shift(*frame_shift(cal, meta, size))
 
 
-def labeled_planes(cal, folder, exclusive=(), name="", lock=False):
+def labeled_planes(cal, folder, exclusive=(), name="", lock=False, place=False):
     """Every labeled saved frame, straightened for `cal`: a list of
     (stem, meta, reader-after-sampling) - the reader holds its values and cuts.
     lock=True reads each the way a live read would, lit lights placing it (0.10.0, check_frames); a fit
-    keeps the calibration's own positions, since it samples the straightened frames itself."""
+    keeps the calibration's own positions, since it samples the straightened frames itself.
+    place=True (0.10.3, the digit fit) straightens each frame where its PLACED lights put it, as a live read
+    will from then on - a frame saved while lights no fit had placed held the panel a few px off is fitted
+    where it really was. Frames with no placed light lit, and calibrations with anchors, stay as saved."""
     out = []
     for stem, meta in saved_frames(folder):
         label = meta.get("label")
@@ -2164,6 +2215,11 @@ def labeled_planes(cal, folder, exclusive=(), name="", lock=False):
         reader = Reader(cal, None, exclusive, name)
         reader.set_pose(frame_pose(cal, meta, size), size)
         straight = straighten(image, reader.warp)
+        if place and not cal.anchors and any(led.get("placed") for led in cal.leds):
+            shift, _ = reader._lock(channel_plane(straight, cal.channel), Transform())
+            if shift != (0.0, 0.0) and (reader.lights or {}).get("placed"):
+                reader.shift_pose(shift[0], shift[1], size)
+                straight = straighten(image, reader.warp)
         reader._sample(straight, resolve=True, lock=lock)
         out.append((stem, meta, reader, straight))
     return out
@@ -2276,7 +2332,11 @@ def fit_lights(data, folder, exclusive=(), name=""):
     Each frame's lit lights sit (frame shift) + (that light's own error) from the calibration. Alternating
     medians separate the two: a frame's shift is the median of its lights' offsets less their errors, a
     light's error the median over frames of its offset less the frame's shift. Returns (fitted copy of
-    `data`, moves) - nothing is saved."""
+    `data`, moves) - nothing is saved.
+    0.10.3: every light seen on FIT_LIGHT_FRAMES frames comes back "placed": true, moved or not. Lights that
+    already are placed are the measure - a frame's shift is taken from its placed lights alone and they are
+    the zero, so the rest move to them and not the other way round. Until a calibration has a placed light
+    the frames are the zero, as before."""
     data = json.loads(json.dumps(data))
     cal = Calibration(data=data, quiet=True)
     frames = light_residuals(cal, folder, exclusive, name)
@@ -2285,11 +2345,13 @@ def fit_lights(data, folder, exclusive=(), name=""):
         for n in found:
             seen[n] = seen.get(n, 0) + 1
     bias = {n: (0.0, 0.0) for n in seen}
+    placed = {led["name"] for led in data["leds"] if led.get("placed")} & set(seen)
     shift = {}
     for _ in range(6):
         for f, found in frames.items():
-            shift[f] = (float(np.median([d[0] - bias[n][0] for n, d in found.items()])),
-                        float(np.median([d[1] - bias[n][1] for n, d in found.items()])))
+            by = [n for n in found if n in placed] or list(found)       # its placed lights place a frame
+            shift[f] = (float(np.median([found[n][0] - bias[n][0] for n in by])),
+                        float(np.median([found[n][1] - bias[n][1] for n in by])))
         for n in seen:
             xs = [found[n][0] - shift[f][0] for f, found in frames.items() if n in found]
             ys = [found[n][1] - shift[f][1] for f, found in frames.items() if n in found]
@@ -2303,10 +2365,15 @@ def fit_lights(data, folder, exclusive=(), name=""):
     # out of step with its digits; the next load's lock moved the panel to the lights and the digits misread.
     zx = -float(np.median([sh[0] for sh in shift.values()]))
     zy = -float(np.median([sh[1] for sh in shift.values()]))
+    anchors = [n for n in sure if n in placed]
+    if anchors:                                 # 0.10.3: the placed lights are the zero
+        zx = float(np.median([bias[n][0] for n in anchors]))
+        zy = float(np.median([bias[n][1] for n in anchors]))
     for led in data["leds"]:
         n = led["name"]
         if n not in sure:
             continue
+        led["placed"] = True
         bx, by = bias[n][0] - zx, bias[n][1] - zy
         if math.hypot(bx, by) < FIT_LIGHT_MIN:
             continue
@@ -2337,7 +2404,7 @@ def fit_digits(data, folder, exclusive=(), name=""):
     import copy
     data = copy.deepcopy(data)
     cal = Calibration(data=data, quiet=True)
-    frames = labeled_planes(cal, folder, exclusive, name)
+    frames = labeled_planes(cal, folder, exclusive, name, place=True)
     digits = sorted(data["digits"], key=lambda d: d["index"])
     n_seg = len(SEG_ORDER)
     specs = [d["segments"][s] for d in digits for s in SEG_ORDER]
@@ -3461,6 +3528,7 @@ class Machine:
         lights = reader.lights
         payload["panel"]["lights"] = None if not lights else {
             "dx": lights["dx"], "dy": lights["dy"], "marks": lights["marks"],
+            "placed": lights.get("placed", 0),          # 0.10.3: how many of them a fit has placed (they decide)
             "checked": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(lights["at"]))}
         self.frames.record(reader.captures, chosen, reader.expect, reader.counting)
         self.memory = (reader.last_clean, reader.ticked_at)

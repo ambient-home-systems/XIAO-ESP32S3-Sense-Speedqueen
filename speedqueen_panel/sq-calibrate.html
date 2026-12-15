@@ -1385,6 +1385,10 @@ function buildCalibration() {
     if (!p) continue;
     const r = region(`led:${name}`);
     const out = { ...(baseLeds.get(name) || {}), name, group, label, x: p.x, y: p.y, threshold: r.t };
+    // 0.10.3: "placed" is the decoder's (a fit measured this light on saved frames) - a light moved by hand is
+    // no longer where that fit put it, so the mark goes and the next fit places it again
+    const was = baseLeds.get(name);
+    if (was && (was.x !== p.x || was.y !== p.y)) delete out.placed;
     if (r.samples) out.samples = r.samples; else delete out.samples;
     ledsOut.push(out);
   }
